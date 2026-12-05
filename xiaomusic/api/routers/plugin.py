@@ -15,11 +15,31 @@ from fastapi import (
 )
 
 from xiaomusic.api.dependencies import (
+    config,
     verification,
     xiaomusic,
 )
+from xiaomusic.utils.security_utils import (
+    JS_PLUGIN_EXTENSION,
+    MAX_JS_PLUGIN_SIZE_BYTES,
+    build_self_netlocs,
+    resolve_safe_plugin_path,
+    validate_plugin_name,
+    validate_proxy_url,
+)
 
 router = APIRouter(dependencies=[Depends(verification)])
+JS_PLUGIN_DISABLED_DETAIL = (
+    "JS 插件执行默认关闭，如需启用请配置 XIAOMUSIC_ENABLE_JS_PLUGIN=true"
+)
+
+
+def _require_js_plugin_manager():
+    """确保 JS 插件管理器存在且已显式开启 JS 插件执行。"""
+    manager = getattr(xiaomusic, "js_plugin_manager", None)
+    if not manager or not manager.is_js_plugin_enabled():
+        raise HTTPException(status_code=403, detail=JS_PLUGIN_DISABLED_DETAIL)
+    return manager
 
 
 @router.get("/api/platforms")
@@ -64,152 +84,116 @@ def get_js_plugins(
 @router.put("/api/js-plugins/{plugin_name}/enable")
 def enable_js_plugin(plugin_name: str):
     """启用插件"""
+    manager = _require_js_plugin_manager()
     try:
-        if (
-            not hasattr(xiaomusic, "js_plugin_manager")
-            or not xiaomusic.js_plugin_manager
-        ):
-            return {"success": False, "error": "JS Plugin Manager not available"}
-
-        success = xiaomusic.js_plugin_manager.enable_plugin(plugin_name)
+        safe_name = validate_plugin_name(plugin_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        success = manager.enable_plugin(safe_name)
         return {"success": success}
-
-    except Exception as e:
-        return {"success": False, "error": str(e)}
+    except Exception as exc:
+        return {"success": False, "error": str(exc)}
 
 
 @router.put("/api/js-plugins/{plugin_name}/disable")
 def disable_js_plugin(plugin_name: str):
     """禁用插件"""
+    manager = _require_js_plugin_manager()
     try:
-        if (
-            not hasattr(xiaomusic, "js_plugin_manager")
-            or not xiaomusic.js_plugin_manager
-        ):
-            return {"success": False, "error": "JS Plugin Manager not available"}
-
-        success = xiaomusic.js_plugin_manager.disable_plugin(plugin_name)
+        safe_name = validate_plugin_name(plugin_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        success = manager.disable_plugin(safe_name)
         return {"success": success}
-
-    except Exception as e:
-        return {"success": False, "error": str(e)}
+    except Exception as exc:
+        return {"success": False, "error": str(exc)}
 
 
 @router.delete("/api/js-plugins/{plugin_name}/uninstall")
 def uninstall_js_plugin(plugin_name: str):
     """卸载插件"""
+    manager = _require_js_plugin_manager()
     try:
-        if (
-            not hasattr(xiaomusic, "js_plugin_manager")
-            or not xiaomusic.js_plugin_manager
-        ):
-            return {"success": False, "error": "JS Plugin Manager not available"}
-
-        success = xiaomusic.js_plugin_manager.uninstall_plugin(plugin_name)
+        safe_name = validate_plugin_name(plugin_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        success = manager.uninstall_plugin(safe_name)
         return {"success": success}
-
-    except Exception as e:
-        return {"success": False, "error": str(e)}
+    except Exception as exc:
+        return {"success": False, "error": str(exc)}
 
 
 @router.post("/api/js-plugins/upload")
 async def upload_js_plugin(file: UploadFile = File(...)):
-    """上传 JS 插件"""
+    """上传 JS 插件，校验启用开关、单级文件名、路径边界和体积上限。"""
+    manager = _require_js_plugin_manager()
+    raw_filename = file.filename or ""
+    if not raw_filename.endswith(JS_PLUGIN_EXTENSION):
+        raise HTTPException(status_code=400, detail="只允许上传 .js 文件")
+
+    plugin_dir = manager.plugins_dir
+    os.makedirs(plugin_dir, exist_ok=True)
+    raw_name = raw_filename[: -len(JS_PLUGIN_EXTENSION)]
     try:
-        # 验证文件扩展名
-        if not file.filename.endswith(".js"):
-            raise HTTPException(status_code=400, detail="只允许上传 .js 文件")
+        safe_name = validate_plugin_name(raw_name)
+        file_path = resolve_safe_plugin_path(plugin_dir, safe_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        # 使用 JSPluginManager 中定义的插件目录
-        if (
-            not hasattr(xiaomusic, "js_plugin_manager")
-            or not xiaomusic.js_plugin_manager
-        ):
-            raise HTTPException(
-                status_code=500, detail="JS Plugin Manager not available"
-            )
+    safe_filename = f"{safe_name}{JS_PLUGIN_EXTENSION}"
+    if os.path.exists(file_path):
+        raise HTTPException(
+            status_code=409,
+            detail=f"插件 {safe_filename} 已存在，请重命名后再上传！",
+        )
 
-        plugin_dir = xiaomusic.js_plugin_manager.plugins_dir
-        os.makedirs(plugin_dir, exist_ok=True)
-        # 校验命名是否是保留字段【ALL/all/OpenAPI】，是的话抛错
-        sys_files = ["ALL.js", "all.js", "OpenAPI.js", "OPENAPI.js"]
-        if file.filename in sys_files:
-            raise HTTPException(
-                status_code=409,
-                detail=f"插件名非法，不能命名为： {sys_files} ，请修改后再上传！",
-            )
-        file_path = os.path.join(plugin_dir, file.filename)
-        # 校验是否已存在同名js插件 存在则提示，停止上传
-        if os.path.exists(file_path):
-            raise HTTPException(
-                status_code=409,
-                detail=f"插件 {file.filename} 已存在，请重命名后再上传！",
-            )
-        file_path = os.path.join(plugin_dir, file.filename)
+    content = await file.read(MAX_JS_PLUGIN_SIZE_BYTES + 1)
+    if len(content) > MAX_JS_PLUGIN_SIZE_BYTES:
+        raise HTTPException(status_code=413, detail="JS 插件文件体积超出上限")
 
-        # 写入文件内容
-        async with aiofiles.open(file_path, "wb") as f:
-            content = await file.read()
-            await f.write(content)
+    async with aiofiles.open(file_path, "wb") as f:
+        await f.write(content)
 
-        # 更新插件配置文件
-        plugin_name = os.path.splitext(file.filename)[0]
-        xiaomusic.js_plugin_manager.update_plugin_config(plugin_name, file.filename)
-
-        # 重新加载插件
-        xiaomusic.js_plugin_manager.reload_plugins()
-
-        return {"success": True, "message": "插件上传成功"}
-
-    except Exception as e:
-        return {"success": False, "error": str(e)}
+    manager.update_plugin_config(safe_name, safe_filename)
+    manager.reload_plugins()
+    return {"success": True, "message": "插件上传成功"}
 
 
 @router.post("/api/js-plugins/import-online")
 async def import_online_plugin(request: Request):
-    """在线导入 JS 插件"""
+    """在线导入 JS 插件，校验启用开关、防 SSRF 与防路径穿越。"""
+    manager = _require_js_plugin_manager()
+    request_json = await request.json()
+    url = request_json.get("url", "")
+    if not url:
+        return {"success": False, "error": "请输入插件地址"}
+
     try:
-        request_json = await request.json()
-        url = request_json.get("url")
+        parsed = await validate_proxy_url(url, self_netlocs=build_self_netlocs(config))
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
 
-        if not url:
-            return {"success": False, "error": "请输入插件地址"}
+    import re
 
-        if not url.startswith(("http://", "https://")):
-            return {"success": False, "error": "请输入有效的HTTP地址"}
+    filename = os.path.basename(parsed.path)
+    if not filename.endswith(JS_PLUGIN_EXTENSION):
+        filename = re.sub(r"[^\w\-]", "_", parsed.netloc) + JS_PLUGIN_EXTENSION
+    raw_name = filename[: -len(JS_PLUGIN_EXTENSION)]
+    try:
+        safe_name = validate_plugin_name(raw_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        if (
-            not hasattr(xiaomusic, "js_plugin_manager")
-            or not xiaomusic.js_plugin_manager
-        ):
-            return {"success": False, "error": "JS Plugin Manager not available"}
-
-        import re
-        from urllib.parse import urlparse
-
-        parsed = urlparse(url)
-        filename = os.path.basename(parsed.path)
-        if not filename.endswith(".js"):
-            filename = re.sub(r"[^\w\-]", "_", parsed.netloc) + ".js"
-
-        plugin_name = os.path.splitext(filename)[0]
-
-        sys_files = ["ALL", "all", "OpenAPI", "OPENAPI"]
-        if plugin_name in sys_files:
-            return {"success": False, "error": f"插件名非法，不能命名为：{sys_files}"}
-
-        success = await asyncio.to_thread(
-            xiaomusic.js_plugin_manager.download_single_plugin, plugin_name, url
-        )
-
-        if success:
-            xiaomusic.js_plugin_manager.reload_plugins()
-            return {"success": True, "message": f"插件 {filename} 导入成功"}
-        else:
-            return {"success": False, "error": "下载或保存插件失败"}
-
-    except Exception as e:
-        return {"success": False, "error": str(e)}
+    success = await asyncio.to_thread(
+        manager.download_single_plugin, safe_name, url
+    )
+    if success:
+        manager.reload_plugins()
+        return {"success": True, "message": f"插件 {safe_name}.js 导入成功"}
+    return {"success": False, "error": "下载或保存插件失败"}
 
 
 # ----------------------------LX Server接口相关函数---------------------------------------
@@ -369,8 +353,9 @@ def get_plugin_source_info():
 @router.post("/api/plugin-source/refresh")
 def refresh_plugin_source():
     """更新订阅源"""
+    manager = _require_js_plugin_manager()
     try:
-        return xiaomusic.js_plugin_manager.refresh_plugin_source()
+        return manager.refresh_plugin_source()
     except Exception as e:
         return {"success": False, "error": str(e)}
 

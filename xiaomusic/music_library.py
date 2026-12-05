@@ -31,17 +31,28 @@ from xiaomusic.utils.music_utils import (
     save_picture_by_base64,
     set_music_tag_to_file,
 )
-from xiaomusic.utils.network_utils import MusicUrlCache
+import secrets
+from xiaomusic.utils.network_utils import LRUCache, MusicUrlCache
 from xiaomusic.utils.system_utils import try_add_access_control_param
 from xiaomusic.utils.text_utils import custom_sort_key, find_best_match, fuzzyfinder
 
-# 短 token 缓存，避免长 URL 超出小爱音箱固件限制
-_proxy_token_cache: dict = {}  # token -> (origin_url, is_radio)
+PROXY_TOKEN_CACHE_MAX_SIZE = 2048
+PROXY_TOKEN_BYTES = 16
+
+# 短 token 缓存，避免长 URL 超出小爱音箱固件限制，同时限制最大容量防内存泄漏
+_proxy_token_cache: LRUCache = LRUCache(max_size=PROXY_TOKEN_CACHE_MAX_SIZE)
 
 
 def set_proxy_token(token: str, origin_url: str, is_radio: bool) -> None:
     """存储 token -> (origin_url, is_radio) 映射"""
     _proxy_token_cache[token] = (origin_url, bool(is_radio))
+
+
+def create_proxy_token(origin_url: str, is_radio: bool = False) -> str:
+    """签发随机短 token 并缓存对应的真实代理目标地址"""
+    token = secrets.token_urlsafe(PROXY_TOKEN_BYTES)
+    set_proxy_token(token, origin_url, is_radio)
+    return token
 
 
 def get_proxy_token(token: str):
@@ -1318,8 +1329,7 @@ class MusicLibrary:
     def _get_proxy_url(self, origin_url, is_radio=None):
         """获取代理URL
 
-        使用短 token 替代完整 base64 URL，避免 URL 过长超出小爱音箱等设备固件的
-        HTTP 客户端 URL 长度限制（通常约 1024 字节），导致请求被截断返回 400。
+        仅使用后端签发的短 token，避免超长 URL 截断，同时避免暴露未鉴权 urlb64。
 
         Args:
             origin_url: 原始URL
@@ -1328,23 +1338,14 @@ class MusicLibrary:
         Returns:
             str: 代理URL
         """
-        import secrets
-
-        try:
-            proxy_type = "radio" if is_radio else "music"
-            token = secrets.token_urlsafe(8)
-            set_proxy_token(token, origin_url, bool(is_radio))
-            proxy_url = f"{self.config.hostname}:{self.config.public_port}/proxy/{proxy_type}?token={token}"
-            self.log.info(f"Using token proxy url: {proxy_url}")
-            return proxy_url
-        except Exception as e:
-            # fallback: 兼容旧方式
-            self.log.warning(f"token proxy failed, fallback to urlb64: {e}")
-            urlb64 = base64.b64encode(origin_url.encode("utf-8")).decode("utf-8")
-            proxy_type = "radio" if is_radio else "music"
-            proxy_url = f"{self.config.hostname}:{self.config.public_port}/proxy/{proxy_type}?urlb64={urlb64}"
-            self.log.info(f"Using proxy url: {proxy_url}")
-            return proxy_url
+        proxy_type = "radio" if is_radio else "music"
+        token = create_proxy_token(origin_url, bool(is_radio))
+        proxy_url = (
+            f"{self.config.hostname}:{self.config.public_port}"
+            f"/proxy/{proxy_type}?token={token}"
+        )
+        self.log.info(f"Using token proxy url: {proxy_url}")
+        return proxy_url
 
     def _get_local_music_url(self, name):
         """获取本地音乐播放地址

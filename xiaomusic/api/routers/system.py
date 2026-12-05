@@ -42,11 +42,14 @@ from xiaomusic.api.dependencies import (
     xiaomusic,
 )
 from xiaomusic.qrcode_login import MiJiaAPI
+from xiaomusic.utils.security_utils import (
+    mask_sensitive_config_dict,
+    restore_masked_config_fields,
+)
 from xiaomusic.utils.system_utils import (
+    ONLINE_UPDATE_DISABLED_MSG,
     deepcopy_data_no_sensitive_info,
     get_latest_version,
-    restart_xiaomusic,
-    update_version,
 )
 
 router = APIRouter(dependencies=[Depends(verification)])
@@ -122,11 +125,9 @@ def getversion():
 
 @router.get("/getsetting")
 async def getsetting(need_device_list: bool = False):
-    """获取设置"""
+    """获取设置，敏感凭据字段统一脱敏返回。"""
     config_data = xiaomusic.getconfig()
-    data = asdict(config_data)
-    data["password"] = "******"
-    data["httpauth_password"] = "******"
+    data = mask_sensitive_config_dict(asdict(config_data))
     if need_device_list:
         device_list = await xiaomusic.getalldevices()
         log.info(f"getsetting device_list: {device_list}")
@@ -143,13 +144,7 @@ async def savesetting(request: Request):
         debug_data = deepcopy_data_no_sensitive_info(data)
         log.info(f"saveconfig: {debug_data}")
         config_obj = xiaomusic.getconfig()
-        if data.get("password") == "******" or data.get("password", "") == "":
-            data["password"] = config_obj.password
-        if (
-            data.get("httpauth_password") == "******"
-            or data.get("httpauth_password", "") == ""
-        ):
-            data["httpauth_password"] = config_obj.httpauth_password
+        data = restore_masked_config_fields(data, config_obj)
         await xiaomusic.saveconfig(data)
 
         # 重置 HTTP 服务器配置
@@ -173,16 +168,7 @@ async def modifiysetting(request: Request):
         log.info(f"modifiysetting: {debug_data}")
 
         config_obj = xiaomusic.getconfig()
-
-        # 处理密码字段，如果是 ****** 或空字符串则保持原值
-        if "password" in data and (
-            data["password"] == "******" or data["password"] == ""
-        ):
-            data["password"] = config_obj.password
-        if "httpauth_password" in data and (
-            data["httpauth_password"] == "******" or data["httpauth_password"] == ""
-        ):
-            data["httpauth_password"] = config_obj.httpauth_password
+        data = restore_masked_config_fields(data, config_obj)
 
         # 检查是否有HTTP服务器相关配置被修改
         has_http_config_changed = any(
@@ -292,15 +278,8 @@ async def latest_version():
 
 @router.post("/updateversion")
 async def updateversion(version: str = "", lite: bool = True):
-    """更新版本"""
-    import asyncio
-
-    ret = await update_version(version, lite)
-    if ret != "OK":
-        return {"ret": ret}
-
-    asyncio.create_task(restart_xiaomusic())
-    return {"ret": "OK"}
+    """在线自更新接口已禁用，避免从外部代理下载无校验覆盖包。"""
+    raise HTTPException(status_code=403, detail=ONLINE_UPDATE_DISABLED_MSG)
 
 
 @router.get("/docs", include_in_schema=False)
