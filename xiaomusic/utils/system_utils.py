@@ -16,7 +16,12 @@ from urllib.parse import urlparse
 import aiohttp
 from requests.utils import cookiejar_from_dict
 
+from xiaomusic.utils.security_utils import SENSITIVE_CONFIG_FIELDS, SENSITIVE_MASK
+
 log = logging.getLogger(__package__)
+ONLINE_UPDATE_DISABLED_MSG = (
+    "出于安全考虑已禁用在线自更新，请通过重新拉取或构建容器镜像升级"
+)
 
 
 def parse_cookie_string_to_dict(cookie_string: str):
@@ -94,12 +99,7 @@ def deepcopy_data_no_sensitive_info(data, fields_to_anonymize: list = None):
         脱敏后的深拷贝数据
     """
     if fields_to_anonymize is None:
-        fields_to_anonymize = [
-            "account",
-            "password",
-            "httpauth_username",
-            "httpauth_password",
-        ]
+        fields_to_anonymize = list(SENSITIVE_CONFIG_FIELDS)
 
     copy_data = copy.deepcopy(data)
 
@@ -108,12 +108,12 @@ def deepcopy_data_no_sensitive_info(data, fields_to_anonymize: list = None):
         # 对字典进行处理
         for field in fields_to_anonymize:
             if field in copy_data:
-                copy_data[field] = "******"
+                copy_data[field] = SENSITIVE_MASK
     else:
         # 对对象进行处理
         for field in fields_to_anonymize:
             if hasattr(copy_data, field):
-                setattr(copy_data, field, "******")
+                setattr(copy_data, field, SENSITIVE_MASK)
 
     return copy_data
 
@@ -225,87 +225,16 @@ async def restart_xiaomusic() -> int:
 
 
 async def update_version(version: str, lite: bool = True) -> str:
-    """
-    更新 xiaomusic 版本
-
-    Args:
-        version: 版本号
-        lite: 是否使用 lite 版本
-
-    Returns:
-        结果消息
-    """
-    if not is_docker():
-        ret = "xiaomusic 更新只能在 docker 中进行"
-        log.info(ret)
-        return ret
-    lite_tag = ""
-    if lite:
-        lite_tag = "-lite"
-    arch = get_os_architecture()
-    if "unknown" in arch:
-        log.warning(f"update_version failed: {arch}")
-        return arch
-    # https://github.com/hanxi/xiaomusic/releases/download/main/app-amd64-lite.tar.gz
-    url = f"https://gproxy.hanxi.cc/proxy/hanxi/xiaomusic/releases/download/{version}/app-{arch}{lite_tag}.tar.gz"
-    target_directory = "/app"
-    return await download_and_extract(url, target_directory)
+    """已禁用从第三方代理无校验下载覆盖代码的在线自更新能力。"""
+    log.warning(
+        f"Blocked online self-update request: version={version}, lite={lite}"
+    )
+    return ONLINE_UPDATE_DISABLED_MSG
 
 
 async def download_and_extract(url: str, target_directory: str) -> str:
-    """
-    下载并解压文件
-
-    Args:
-        url: 下载 URL
-        target_directory: 目标目录
-
-    Returns:
-        结果消息
-    """
-    ret = "OK"
-    # 创建目标目录
-    os.makedirs(target_directory, exist_ok=True)
-
-    # 使用 aiohttp 异步下载文件
-    async with aiohttp.ClientSession() as session:
-        async with session.get(url) as response:
-            if response.status == 200:
-                file_name = os.path.join(target_directory, url.split("/")[-1])
-                file_name = os.path.normpath(file_name)
-                if not file_name.startswith(target_directory):
-                    log.warning(f"Invalid file path: {file_name}")
-                    return "Invalid file path"
-                with open(file_name, "wb") as f:
-                    # 以块的方式下载文件，防止内存占用过大
-                    async for chunk in response.content.iter_any():
-                        f.write(chunk)
-                log.info(f"文件下载完成: {file_name}")
-
-                # 解压下载的文件
-                if file_name.endswith(".tar.gz"):
-                    await extract_tar_gz(file_name, target_directory)
-                else:
-                    ret = f"下载失败, 包有问题: {file_name}"
-                    log.warning(ret)
-
-            else:
-                ret = f"下载失败, 状态码: {response.status}"
-                log.warning(ret)
-    return ret
-
-
-async def extract_tar_gz(file_name: str, target_directory: str) -> None:
-    """
-    解压 tar.gz 文件
-
-    Args:
-        file_name: 文件路径
-        target_directory: 目标目录
-    """
-    # 使用 asyncio.create_subprocess_exec 执行 tar 解压命令
-    command = ["tar", "-xzvf", file_name, "-C", target_directory]
-    # 启动子进程执行解压命令
-    await asyncio.create_subprocess_exec(*command)
-    # 不等待子进程完成
-    log.info(f"extract_tar_gz ing {file_name}")
+    """已禁用无完整性校验的远程压缩包覆盖解压功能。"""
+    log.warning(
+        f"Blocked unverified download_and_extract: url={url}, target={target_directory}"
+    )
+    return ONLINE_UPDATE_DISABLED_MSG

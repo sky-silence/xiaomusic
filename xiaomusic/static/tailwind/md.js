@@ -965,20 +965,9 @@ function timedShutDown(cmd) {
   }, 3000);
 }
 
-// 绑定点击事件，显示弹窗
+// 在线自更新已禁用，不再从外部域名拉取版本列表或覆盖应用代码
 $('#version').on('click', function () {
-  $.get("https://xdocs.hanxi.cc/versions.json", function (data, status) {
-    console.log(data);
-    const versionSelect = document.getElementById("update-version");
-    versionSelect.innerHTML = "";
-    data.forEach((item) => {
-      const option = document.createElement("option");
-      option.value = item.version;
-      option.textContent = item.version;
-      versionSelect.appendChild(option);
-    });
-  });
-  $('#update-component').show();
+  alert('出于安全考虑已禁用在线自更新，请通过重新拉取或构建容器镜像升级。');
 });
 
 // 关闭更新弹窗
@@ -987,24 +976,7 @@ function toggleUpdate() {
 }
 
 function doUpdates() {
-  const version = $("#update-version").val();
-  let lite = $("#lite").val();
-  $.ajax({
-    type: "POST",
-    url: `/updateversion?version=${version}&lite=${lite}`,
-    contentType: "application/json; charset=utf-8",
-    success: (data) => {
-      if (data.ret == "OK") {
-        alert(`更新成功,请刷新页面`);
-        location.reload();
-      } else {
-        alert(`更新失败: ${data.ret}`);
-      }
-    },
-    error: () => {
-      alert(`更新失败`);
-    },
-  });
+  alert('出于安全考虑已禁用在线自更新，请通过重新拉取或构建容器镜像升级。');
 }
 
 function confirmSearch() {

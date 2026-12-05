@@ -2,11 +2,20 @@
 
 /**
  * JS 插件运行器
- * 在安全的沙箱环境中运行 MusicFree JS 插件
+ * 在受限 VM 上下文 + Node.js 权限模型中运行 MusicFree JS 插件。
+ * 安全提示：node:vm 本身并非绝对强沙箱，请勿加载不可信来源的第三方插件。
  */
 
 const vm = require('vm');
-const fs = require('fs');
+
+const PLUGIN_LOAD_TIMEOUT_MS = 10000;
+const MAX_TIMER_DELAY_MS = 10000;
+const VM_CONTEXT_OPTIONS = {
+    codeGeneration: {
+        strings: false,
+        wasm: false
+    }
+};
 
 // 设置编码
 process.stdin.setEncoding('utf8');
@@ -120,8 +129,8 @@ class PluginRunner {
             // 创建安全的沙箱环境
             const sandbox = this.createSandbox();
 
-            // 创建上下文
-            const context = vm.createContext(sandbox);
+            // 创建受限上下文（禁止 eval / Function / Wasm 字符串代码生成，阻断常见原型链逃逸）
+            const context = vm.createContext(sandbox, VM_CONTEXT_OPTIONS);
 
             // 包装代码以支持 ES6 模块语法
             const wrappedCode = `
@@ -141,7 +150,7 @@ class PluginRunner {
 
             // 执行插件代码
             const options = {
-                timeout: 10000,
+                timeout: PLUGIN_LOAD_TIMEOUT_MS,
                 displayErrors: true,
                 breakOnSigint: false
             };
@@ -169,27 +178,26 @@ class PluginRunner {
     }
 
     createSandbox() {
-        const safeConsole = {
-            log: (...args) => {},  // 禁用插件的 console.log 避免干扰主进程通信
-            warn: (...args) => console.warn(`[PLUGIN]`, ...args),  // 保留警告，但添加标识
-            error: (...args) => console.error(`[PLUGIN]`, ...args), // 保留错误，但添加标识
-            debug: (...args) => {}  // 禁用调试输出
-        };
+        const safeConsole = Object.freeze(Object.assign(Object.create(null), {
+            log: () => {},
+            warn: (...args) => console.warn('[PLUGIN]', ...args),
+            error: (...args) => console.error('[PLUGIN]', ...args),
+            debug: () => {}
+        }));
 
         const safeFetch = async (url, options = {}) => {
-            // 代理网络请求到主进程
             return await this.proxyFetch(url, options);
         };
 
         const safeTimer = (callback, delay) => {
-            if (delay > 10000) { // 最大10秒
+            if (delay > MAX_TIMER_DELAY_MS) {
                 throw new Error('Timer delay too long');
             }
             return setTimeout(callback, delay);
         };
 
-        // 支持的模块列表
-        const allowedModules = {
+        // 支持的模块白名单（使用无原型字典避免 __proto__ / constructor 查找）
+        const allowedModules = Object.assign(Object.create(null), {
             'axios': require('axios'),
             'crypto-js': require('crypto-js'),
             'he': require('he'),
@@ -197,10 +205,10 @@ class PluginRunner {
             'cheerio': require('cheerio'),
             'qs': require('qs'),
             'big-integer': require('big-integer')
-        };
+        });
 
         const safeRequire = (moduleName) => {
-            if (allowedModules[moduleName]) {
+            if (Object.prototype.hasOwnProperty.call(allowedModules, moduleName)) {
                 return allowedModules[moduleName];
             }
             throw new Error(`Module '${moduleName}' is not allowed or not installed`);
@@ -209,45 +217,34 @@ class PluginRunner {
         const module = { exports: {} };
         const exports = module.exports;
 
-        // 模拟 env 对象
-        const env = {
+        const env = Object.freeze(Object.assign(Object.create(null), {
             getUserVariables: () => ({
                 music_u: '',
                 ikun_key: '',
                 source: ''
             })
-        };
+        }));
 
-        return {
-            // 基础对象
+        return Object.assign(Object.create(null), {
             console: safeConsole,
             Buffer: Buffer,
             Math: Math,
             Date: Date,
             JSON: JSON,
-
-            // 受限的全局对象
             global: undefined,
+            globalThis: undefined,
             process: undefined,
-
-            // 受限的网络访问
             fetch: safeFetch,
             XMLHttpRequest: undefined,
-
-            // 受限的定时器
             setTimeout: safeTimer,
             setInterval: undefined,
             clearTimeout: clearTimeout,
             clearInterval: clearInterval,
-
-            // 模块系统
             module: module,
             exports: exports,
             require: safeRequire,
-
-            // MusicFree 环境对象
             env: env
-        };
+        });
     }
 
     detectCapabilities(plugin) {
@@ -296,9 +293,6 @@ class PluginRunner {
             // console.debug(`[JS_PLUGIN_RUNNER] Calling search with query: ${query}, page: ${page}, type: ${type}`);
             const result = await plugin.search(query, page, type);
 
-            // 将调试信息写入日志文件而不是控制台
-            fs.appendFileSync('00-plugin_debug.log', `===========================${pluginName}插件原始返回结果：===================================\n`);
-            fs.appendFileSync('00-plugin_debug.log', `${JSON.stringify(result, null, 2)}\n`);
             // 严格验证返回结果 - 参考 MusicFreeDesktop 实现
             if (!result || typeof result !== 'object') {
                 console.error(`[JS_PLUGIN_RUNNER] Invalid search result from plugin ${pluginName}:`, typeof result);

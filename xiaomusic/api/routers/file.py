@@ -3,7 +3,8 @@ import base64
 import os
 import shutil
 import uuid
-from urllib.parse import urlparse
+from typing import Annotated
+from urllib.parse import ParseResult, urljoin, urlparse
 
 import aiohttp
 from fastapi import (
@@ -13,6 +14,7 @@ from fastapi import (
     Form,
     HTTPException,
     Request,
+    Response as FastAPIResponse,
     UploadFile,
 )
 from fastapi.responses import (
@@ -21,12 +23,14 @@ from fastapi.responses import (
     Response,
     StreamingResponse,
 )
+from fastapi.security import HTTPBasicCredentials
 from starlette.background import BackgroundTask
 
 from xiaomusic.api.dependencies import (
     access_key_verification,
     config,
     log,
+    security,
     verification,
     xiaomusic,
 )
@@ -35,7 +39,8 @@ from xiaomusic.api.models import (
     DownloadPlayList,
     UrlInfo,
 )
-from xiaomusic.music_library import get_proxy_token
+from xiaomusic.const import SUPPORT_MUSIC_TYPE
+from xiaomusic.music_library import create_proxy_token, get_proxy_token
 from xiaomusic.utils.file_utils import (
     chmoddir,
     clean_temp_dir,
@@ -49,7 +54,27 @@ from xiaomusic.utils.network_utils import (
     download_playlist,
     downloadfile,
 )
+from xiaomusic.utils.security_utils import (
+    ALLOWED_PROXY_SCHEMES,
+    build_self_netlocs,
+    normalize_netloc,
+    parse_self_plugin_url,
+    validate_proxy_url,
+    validate_upload_music_filename,
+)
 from xiaomusic.utils.system_utils import try_add_access_control_param
+
+PROXY_MAX_REDIRECTS = 5
+PROXY_RADIO_TIMEOUT_SEC = 86400
+PROXY_MUSIC_TIMEOUT_SEC = 600
+PROXY_SOCK_READ_TIMEOUT_SEC = 300
+PROXY_FFMPEG_SOCK_READ_TIMEOUT_SEC = 60
+PROXY_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+PROXY_OK_STATUSES = frozenset({200, 206})
+PROXY_TRANSCODE_CONTENT_TYPES = ("video/mp4", "audio/mp4", "audio/aac")
+PROXY_STREAM_CHUNK_SIZE = 4096
+FFMPEG_FEED_CHUNK_SIZE = 65536
+PROXY_URL_LOG_LIMIT = 500
 
 router = APIRouter()
 
@@ -243,18 +268,18 @@ def _process_m3u8_content(m3u8_content: str, base_url: str, is_radio: bool) -> s
             continue
 
         # 处理资源行（.ts、.m3u8 等）
-        # 判断是否为 URL（包含协议或以 / 开头）
-        if stripped_line.startswith(("http://", "https://", "/")):
-            # 绝对 URL，直接使用
+        if stripped_line.startswith(("http://", "https://")):
             resource_url = stripped_line
         else:
-            # 相对 URL，需要拼接
             resource_url = urljoin(base_url, stripped_line)
 
-        # 将资源 URL 替换为代理 URL，使用路径参数方式
-        urlb64 = base64.b64encode(resource_url.encode("utf-8")).decode("utf-8")
+        if urlparse(resource_url).scheme.lower() not in ALLOWED_PROXY_SCHEMES:
+            continue
+
+        # 使用后端签发的短 token，避免暴露任意 urlb64 代理能力
+        token = create_proxy_token(resource_url, is_radio)
         proxy_type = "radio" if is_radio else "music"
-        proxy_url = f"/proxy/{proxy_type}?urlb64={urlb64}"
+        proxy_url = f"/proxy/{proxy_type}?token={token}"
 
         processed_lines.append(proxy_url)
 
@@ -599,7 +624,7 @@ async def downloadonemusic(data: DownloadOneMusic, Verifcation=Depends(verificat
 
 
 @router.get("/download_progress")
-async def get_download_progress(task_id: str = ""):
+async def get_download_progress(task_id: str = "", Verifcation=Depends(verification)):
     """获取下载任务进度
 
     Args:
@@ -869,7 +894,9 @@ async def restart_download(task_id: str, Verifcation=Depends(verification)):
 
 
 @router.post("/uploadytdlpcookie")
-async def upload_yt_dlp_cookie(file: UploadFile = File(...)):
+async def upload_yt_dlp_cookie(
+    file: UploadFile = File(...), Verifcation=Depends(verification)
+):
     """上传 yt-dlp cookies"""
     with open(config.yt_dlp_cookies_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
@@ -881,9 +908,21 @@ async def upload_yt_dlp_cookie(file: UploadFile = File(...)):
 
 
 @router.post("/uploadmusic")
-async def upload_music(playlist: str = Form(...), file: UploadFile = File(...)):
+async def upload_music(
+    playlist: str = Form(...),
+    file: UploadFile = File(...),
+    Verifcation=Depends(verification),
+):
     """上传音乐文件到当前播放列表对应的目录"""
     try:
+        # 校验文件名与音频扩展名，防止路径穿越与任意非音频文件上传
+        try:
+            filename = validate_upload_music_filename(
+                file.filename or "", SUPPORT_MUSIC_TYPE
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         # 选择目标目录：优先尝试由播放列表中已有歌曲推断目录
         dest_dir = config.music_path
         # 特殊歌单映射
@@ -904,18 +943,13 @@ async def upload_music(playlist: str = Form(...), file: UploadFile = File(...)):
         if not os.path.exists(dest_dir):
             os.makedirs(dest_dir, exist_ok=True)
 
-        # 保存文件，避免路径穿越
-        filename = os.path.basename(file.filename)
-        if filename == "":
-            raise HTTPException(status_code=400, detail="Invalid filename")
-
-        dest_path = os.path.join(dest_dir, filename)
+        dest_path = safe_join_path(dest_dir, filename)
         # 避免覆盖已有文件，简单地添加序号后缀
         base, ext = os.path.splitext(filename)
         counter = 1
         while os.path.exists(dest_path):
             filename = f"{base}_{counter}{ext}"
-            dest_path = os.path.join(dest_dir, filename)
+            dest_path = safe_join_path(dest_dir, filename)
             counter += 1
 
         with open(dest_path, "wb") as buffer:
@@ -1040,69 +1074,189 @@ def _is_bili_cdn(netloc: str) -> bool:
     return any(host == s or host.endswith("." + s) for s in _BILI_CDN_SUFFIXES)
 
 
-async def _ffmpeg_mp3_stream(url: str, extra_headers: dict = None):
-    """下载音视频流，pipe 给 FFmpeg stdin 转码为 MP3
-
-    Args:
-        url: 音视频直链 URL
-        extra_headers: 附加请求头（如 bilibili 需要的 Referer/Origin）
-    """
-    import asyncio as _asyncio
-
+def _build_proxy_headers(parsed_url: ParseResult) -> dict[str, str]:
+    """构造外部音频代理请求头，严禁附带本服务任何认证凭据。"""
     headers = {
-        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "cache-control": "no-cache",
+        "pragma": "no-cache",
+        "user-agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/143.0.0.0 Safari/537.36"
+        ),
     }
+    if _is_bili_cdn(parsed_url.netloc):
+        headers["referer"] = "https://www.bilibili.com"
+        headers["origin"] = "https://www.bilibili.com"
+    return headers
+
+
+def _get_allowed_private_netlocs(
+    allow_configured_private: bool, self_netlocs: set[str]
+) -> set[str]:
+    """仅在后端签发 token 模式下，放行用户显式配置的 LXServer 地址。"""
+    if not allow_configured_private:
+        return set()
+    js_manager = getattr(xiaomusic, "js_plugin_manager", None)
+    if not js_manager:
+        return set()
+    base_url = js_manager.get_lx_server_info().get("base_url", "")
+    parsed = urlparse(base_url)
+    if parsed.scheme.lower() not in ALLOWED_PROXY_SCHEMES or not parsed.hostname:
+        return set()
+    netloc = normalize_netloc(parsed.hostname, parsed.port, parsed.scheme.lower())
+    return set() if netloc in self_netlocs else {netloc}
+
+
+def _decode_base64_url(urlb64: str, request_id: str, is_radio: bool) -> str:
+    """解码 urlb64 参数为 UTF-8 URL 字符串。"""
+    if not urlb64:
+        raise HTTPException(status_code=400, detail="缺少 urlb64 或 token 参数")
+    try:
+        return base64.b64decode(urlb64).decode("utf-8")
+    except Exception as exc:
+        log.exception(
+            f"[proxy:{request_id}] Base64解码失败 is_radio={is_radio} urlb64_prefix={urlb64[:80]!r}"
+        )
+        raise HTTPException(
+            status_code=400, detail=f"Base64解码失败: {str(exc)}"
+        ) from exc
+
+
+async def _resolve_proxy_target_url(
+    raw_url: str,
+    allow_self_plugin: bool,
+    self_netlocs: set[str],
+    allowed_private_netlocs: set[str],
+) -> tuple[ParseResult, str]:
+    """解析并校验代理目标 URL，内部 plugin-url 改为进程内直接解析。"""
+    target_url = raw_url
+    if raw_url.startswith("self://"):
+        if not allow_self_plugin:
+            raise HTTPException(status_code=403, detail="禁止代理访问内部地址")
+        try:
+            payload = parse_self_plugin_url(raw_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+        media_source = await xiaomusic.online_music_service.get_media_source_url(
+            payload
+        )
+        target_url = media_source.get("url", "") if isinstance(media_source, dict) else ""
+        if not target_url:
+            raise HTTPException(status_code=404, detail="获取真实音频链接为空")
+
+    try:
+        parsed = await validate_proxy_url(
+            target_url,
+            self_netlocs=self_netlocs,
+            allowed_private_netlocs=allowed_private_netlocs,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return parsed, target_url
+
+
+async def _open_safe_stream_response(
+    session: aiohttp.ClientSession,
+    url: str,
+    headers: dict[str, str],
+    self_netlocs: set[str],
+    allowed_private_netlocs: set[str],
+) -> aiohttp.ClientResponse:
+    """发起禁止自动重定向的请求，并逐跳校验重定向目标防止 SSRF 绕过。"""
+    current_url = url
+    current_headers = headers
+    for _ in range(PROXY_MAX_REDIRECTS + 1):
+        resp = await session.get(
+            current_url, headers=current_headers, allow_redirects=False
+        )
+        if resp.status not in PROXY_REDIRECT_STATUSES:
+            return resp
+        location = resp.headers.get("Location", "")
+        if not location:
+            return resp
+        next_url = urljoin(str(resp.url), location)
+        await resp.release()
+        next_parsed = await validate_proxy_url(
+            next_url,
+            self_netlocs=self_netlocs,
+            allowed_private_netlocs=allowed_private_netlocs,
+        )
+        current_url = next_url
+        current_headers = _build_proxy_headers(next_parsed)
+    raise HTTPException(status_code=502, detail="重定向次数过多")
+
+
+async def _feed_ffmpeg_stream(
+    proc: asyncio.subprocess.Process,
+    url: str,
+    headers: dict[str, str],
+    self_netlocs: set[str],
+    allowed_private_netlocs: set[str],
+) -> None:
+    """将校验后的上游音视频流写入 FFmpeg 标准输入。"""
+    try:
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(
+                total=PROXY_MUSIC_TIMEOUT_SEC,
+                sock_read=PROXY_FFMPEG_SOCK_READ_TIMEOUT_SEC,
+            ),
+            connector=aiohttp.TCPConnector(ssl=True),
+        ) as session:
+            resp = await _open_safe_stream_response(
+                session, url, headers, self_netlocs, allowed_private_netlocs
+            )
+            async with resp:
+                async for chunk in resp.content.iter_chunked(FFMPEG_FEED_CHUNK_SIZE):
+                    if proc.stdin.is_closing():
+                        break
+                    proc.stdin.write(chunk)
+                    await proc.stdin.drain()
+    except Exception as exc:
+        log.exception(f"[bili-ffmpeg] _feed_ffmpeg_stream error: {exc}")
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+
+
+async def _ffmpeg_mp3_stream(
+    url: str,
+    extra_headers: dict | None = None,
+    self_netlocs: set[str] | None = None,
+    allowed_private_netlocs: set[str] | None = None,
+):
+    """下载音视频流，pipe 给 FFmpeg stdin 转码为 MP3，并校验重定向安全。"""
+    checked_self = self_netlocs or build_self_netlocs(config)
+    checked_private = allowed_private_netlocs or set()
+    parsed = await validate_proxy_url(
+        url, self_netlocs=checked_self, allowed_private_netlocs=checked_private
+    )
+    headers = _build_proxy_headers(parsed)
     if extra_headers:
         headers.update(extra_headers)
+
     cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        "pipe:0",
-        "-vn",
-        "-acodec",
-        "libmp3lame",
-        "-b:a",
-        "128k",
-        "-f",
-        "mp3",
-        "pipe:1",
+        "ffmpeg", "-y", "-i", "pipe:0", "-vn",
+        "-acodec", "libmp3lame", "-b:a", "128k", "-f", "mp3", "pipe:1",
     ]
-    proc = await _asyncio.create_subprocess_exec(
+    proc = await asyncio.create_subprocess_exec(
         *cmd,
-        stdin=_asyncio.subprocess.PIPE,
-        stdout=_asyncio.subprocess.PIPE,
-        stderr=_asyncio.subprocess.DEVNULL,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
     )
-
-    async def _feed_ffmpeg():
-        try:
-            async with aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=600, sock_read=60),
-                connector=aiohttp.TCPConnector(ssl=True),
-            ) as session:
-                async with session.get(url, headers=headers) as resp:
-                    async for chunk in resp.content.iter_chunked(65536):
-                        if proc.stdin.is_closing():
-                            break
-                        proc.stdin.write(chunk)
-                        await proc.stdin.drain()
-        except Exception as _fe:
-            log.exception(f"[bili-ffmpeg] _feed_ffmpeg error: {_fe}")
-        finally:
-            try:
-                proc.stdin.close()
-            except Exception:
-                pass
-
-    _asyncio.create_task(_feed_ffmpeg())
+    asyncio.create_task(
+        _feed_ffmpeg_stream(proc, url, headers, checked_self, checked_private)
+    )
 
     async def _gen():
         try:
-            while True:
-                chunk = await proc.stdout.read(4096)
-                if not chunk:
-                    break
+            while chunk := await proc.stdout.read(PROXY_STREAM_CHUNK_SIZE):
                 yield chunk
         finally:
             try:
@@ -1118,304 +1272,215 @@ async def _ffmpeg_mp3_stream(url: str, extra_headers: dict = None):
     )
 
 
-async def _proxy_handler(urlb64: str, is_radio: bool):
-    """代理处理核心逻辑
+def _resolve_proxy_filename(parsed_url: ParseResult, is_m3u8: bool) -> str:
+    """根据最终响应 URL 与类型推断下载响应文件名。"""
+    filename = parsed_url.path.split("/")[-1].split("?")[0]
+    if filename:
+        return filename
+    path_lower = parsed_url.path.lower()
+    if path_lower.endswith(".m3u8") or is_m3u8:
+        return "stream.m3u8"
+    if path_lower.endswith(".m3u"):
+        return "stream.m3u"
+    return "output.mp3"
 
-    Args:
-        urlb64: Base64编码的URL
-        is_radio: 是否为电台直播流
 
-    Returns:
-        Response: 代理响应
-    """
-    request_id = uuid.uuid4().hex[:8]
-    try:
-        # 将Base64编码的URL解码为字符串
-        url_bytes = base64.b64decode(urlb64)
-        url = url_bytes.decode("utf-8")
-    except Exception as e:
-        log.exception(
-            f"[proxy:{request_id}] Base64解码失败 is_radio={is_radio} urlb64_prefix={urlb64[:80]!r}"
-        )
-        raise HTTPException(status_code=400, detail=f"Base64解码失败: {str(e)}") from e
+async def _fetch_proxy_with_safe_redirects(
+    session: aiohttp.ClientSession,
+    request_id: str,
+    url: str,
+    parsed_url: ParseResult,
+    is_radio: bool,
+    self_netlocs: set[str],
+    allowed_private_netlocs: set[str],
+) -> tuple[aiohttp.ClientResponse | None, str | None]:
+    """发起代理请求并逐跳校验重定向；若命中 bilibili CDN 返回需转码 URL。"""
+    current_url = url
+    headers = _build_proxy_headers(parsed_url)
+    log.info(f"[proxy:{request_id}] initial GET url={current_url[:PROXY_URL_LOG_LIMIT]}")
+    resp = await session.get(current_url, headers=headers, allow_redirects=False)
 
-    log.info(f"[proxy:{request_id}] start is_radio={is_radio} url={url[:500]}")
-
-    parsed_url, url = xiaomusic.music_library.expand_self_url(url)
-    log.info(
-        f"[proxy:{request_id}] expand_self_url parsed={parsed_url} final_url={url[:500]}"
-    )
-    if not parsed_url.scheme or not parsed_url.netloc:
-        invalid_url_exc = ValueError("URL缺少协议或域名")
-        log.warning(
-            f"[proxy:{request_id}] invalid url parsed={parsed_url} final_url={url[:500]}"
-        )
-        raise HTTPException(
-            status_code=400, detail="无效的URL格式"
-        ) from invalid_url_exc
-
-    # bilibili CDN URL → FFmpeg 转码为 MP3，避免 LX06 固件格式不兼容
-    # 使用精确域名后缀匹配，避免 mcdn 等子串误伤其他插件；电台流不走 FFmpeg
-    if not is_radio and _is_bili_cdn(parsed_url.netloc):
+    for redirect_count in range(1, PROXY_MAX_REDIRECTS + 1):
+        if resp.status not in PROXY_REDIRECT_STATUSES:
+            return resp, None
+        redirect_url = resp.headers.get("Location", "")
+        if not redirect_url:
+            return resp, None
         log.info(
-            f"[proxy:{request_id}] direct bili cdn detected netloc={parsed_url.netloc} -> ffmpeg url={url[:500]}"
+            f"[proxy:{request_id}] redirect#{redirect_count} status={resp.status} to={redirect_url[:PROXY_URL_LOG_LIMIT]}"
         )
-        return await _ffmpeg_mp3_stream(
-            url,
-            extra_headers={
-                "referer": "https://www.bilibili.com",
-                "origin": "https://www.bilibili.com",
-            },
-        )
+        next_url = urljoin(str(resp.url), redirect_url)
+        await resp.release()
+        try:
+            next_parsed = await validate_proxy_url(
+                next_url,
+                self_netlocs=self_netlocs,
+                allowed_private_netlocs=allowed_private_netlocs,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
-    # 直播流使用更长的超时时间（24小时），普通文件使用10分钟
-    timeout_seconds = 86400 if is_radio else 600
-    log.info(
-        f"[proxy:{request_id}] mode={'radio' if is_radio else 'music'} timeout={timeout_seconds}s netloc={parsed_url.netloc}"
+        if not is_radio and _is_bili_cdn(next_parsed.netloc):
+            return None, next_url
+        resp = await session.get(
+            next_url, headers=_build_proxy_headers(next_parsed), allow_redirects=False
+        )
+    return resp, None
+
+
+def _build_streaming_audio_response(
+    resp: aiohttp.ClientResponse, filename: str, close_session
+) -> StreamingResponse:
+    """将上游响应包装为流式音频响应，并在结束时释放会话。"""
+
+    async def stream_generator():
+        try:
+            async for data in resp.content.iter_chunked(PROXY_STREAM_CHUNK_SIZE):
+                yield data
+        finally:
+            await close_session()
+
+    return StreamingResponse(
+        stream_generator(),
+        media_type=resp.headers.get("Content-Type", "audio/mpeg"),
+        headers={"Content-Disposition": f'inline; filename="{filename}"'},
+        background=BackgroundTask(close_session),
     )
 
-    session = aiohttp.ClientSession(
-        timeout=aiohttp.ClientTimeout(total=timeout_seconds, sock_read=300),
+
+async def _build_proxy_stream_response(
+    request_id: str,
+    resp: aiohttp.ClientResponse,
+    is_radio: bool,
+    close_session,
+    self_netlocs: set[str],
+    allowed_private_netlocs: set[str],
+):
+    """根据上游响应构造转码流、m3u8 改写响应或普通字节流响应。"""
+    final_url = str(resp.url)
+    parsed_url = urlparse(final_url)
+    content_type = resp.headers.get("Content-Type", "").lower()
+
+    if not is_radio and not _is_bili_cdn(parsed_url.netloc):
+        if any(ct in content_type for ct in PROXY_TRANSCODE_CONTENT_TYPES):
+            await close_session()
+            return await _ffmpeg_mp3_stream(
+                final_url,
+                self_netlocs=self_netlocs,
+                allowed_private_netlocs=allowed_private_netlocs,
+            )
+
+    is_m3u8 = (
+        final_url.lower().endswith(".m3u8")
+        or "mpegurl" in content_type
+        or "m3u8" in content_type
+    )
+    filename = _resolve_proxy_filename(parsed_url, is_m3u8)
+
+    if is_m3u8:
+        m3u8_content = await resp.text()
+        await close_session()
+        processed = _process_m3u8_content(m3u8_content, final_url, is_radio)
+        return Response(
+            content=processed,
+            media_type="application/vnd.apple.mpegurl",
+            headers={"Content-Disposition": f'inline; filename="{filename}"'},
+        )
+    return _build_streaming_audio_response(resp, filename, close_session)
+
+
+def _create_proxy_session(is_radio: bool) -> aiohttp.ClientSession:
+    """创建代理请求专用 aiohttp 会话。"""
+    timeout_sec = PROXY_RADIO_TIMEOUT_SEC if is_radio else PROXY_MUSIC_TIMEOUT_SEC
+    return aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(
+            total=timeout_sec, sock_read=PROXY_SOCK_READ_TIMEOUT_SEC
+        ),
         connector=aiohttp.TCPConnector(ssl=True),
     )
 
-    # 复用经过验证的请求头配置
-    def gen_headers(parsed_url):
-        headers = {
-            "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-            "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
-            "cache-control": "no-cache",
-            "pragma": "no-cache",
-            "priority": "u=0, i",
-            "sec-ch-ua": '"Google Chrome";v="143", "Chromium";v="143", "Not A(Brand";v="24"',
-            "sec-ch-ua-mobile": "?0",
-            "sec-ch-ua-platform": '"macOS"',
-            "sec-fetch-dest": "document",
-            "sec-fetch-mode": "navigate",
-            "sec-fetch-site": "none",
-            "sec-fetch-user": "?1",
-            "upgrade-insecure-requests": "1",
-            "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
-        }
-        if parsed_url.netloc == config.get_self_netloc():
-            headers["Authorization"] = config.get_basic_auth()
-        # bilibili CDN 防盗链需要 Referer（精确匹配，避免误伤其他插件）
-        if _is_bili_cdn(parsed_url.netloc):
-            headers["referer"] = "https://www.bilibili.com"
-            headers["origin"] = "https://www.bilibili.com"
-        return headers
+
+async def _proxy_handler(
+    raw_url: str, is_radio: bool, allow_self_plugin: bool = False
+):
+    """代理处理核心逻辑，严格校验目标地址且绝不转发本服务认证头。"""
+    request_id = uuid.uuid4().hex[:8]
+    self_netlocs = build_self_netlocs(config)
+    allowed_private = _get_allowed_private_netlocs(allow_self_plugin, self_netlocs)
+    parsed_url, target_url = await _resolve_proxy_target_url(
+        raw_url, allow_self_plugin, self_netlocs, allowed_private
+    )
+    if not is_radio and _is_bili_cdn(parsed_url.netloc):
+        return await _ffmpeg_mp3_stream(
+            target_url, self_netlocs=self_netlocs, allowed_private_netlocs=allowed_private
+        )
+
+    session = _create_proxy_session(is_radio)
 
     async def close_session():
         if not session.closed:
             await session.close()
 
     try:
-        # 复用download_file中的请求逻辑
-        headers = gen_headers(parsed_url)
-        safe_headers = {
-            k: ("***" if k.lower() == "authorization" else v)
-            for k, v in headers.items()
-        }
-        log.info(
-            f"[proxy:{request_id}] initial GET url={url[:500]} headers={safe_headers}"
+        resp, bili_url = await _fetch_proxy_with_safe_redirects(
+            session, request_id, target_url, parsed_url, is_radio, self_netlocs, allowed_private
         )
-        # 手动处理重定向，确保 bilibili CDN 重定向后仍携带 Referer
-        resp = await session.get(url, headers=headers, allow_redirects=False)
-        max_redirects = 5
-        redirect_count = 0
-        while (
-            resp.status in (301, 302, 303, 307, 308) and redirect_count < max_redirects
-        ):
-            redirect_url = resp.headers.get("Location", "")
-            log.info(
-                f"[proxy:{request_id}] redirect#{redirect_count + 1} status={resp.status} from={resp.url} to={redirect_url[:500]}"
-            )
-            if not redirect_url:
-                break
-            await resp.release()
-            redirect_count += 1
-            import urllib.parse as _urlparse
-
-            resolved_redirect_url = _urlparse.urljoin(str(resp.url), redirect_url)
-            redirect_parsed = _urlparse.urlparse(resolved_redirect_url)
-            redirect_headers = gen_headers(redirect_parsed)
-            safe_redirect_headers = {
-                k: ("***" if k.lower() == "authorization" else v)
-                for k, v in redirect_headers.items()
-            }
-            log.info(
-                f"[proxy:{request_id}] redirect target resolved={resolved_redirect_url[:500]} netloc={redirect_parsed.netloc} headers={safe_redirect_headers}"
-            )
-            # bilibili CDN 防盗链；LX06 固件不兼容 MP4/AAC，切换 FFmpeg 转码
-            # 精确匹配域名后缀，电台流不走 FFmpeg
-            if not is_radio and _is_bili_cdn(redirect_parsed.netloc):
-                log.info(
-                    f"[proxy:{request_id}] redirect to bili cdn detected -> ffmpeg redirect_url={resolved_redirect_url[:500]}"
-                )
-                await close_session()
-                return await _ffmpeg_mp3_stream(
-                    resolved_redirect_url,
-                    extra_headers={
-                        "referer": "https://www.bilibili.com",
-                        "origin": "https://www.bilibili.com",
-                    },
-                )
-            resp = await session.get(
-                resolved_redirect_url, headers=redirect_headers, allow_redirects=False
-            )
-
-        log.info(
-            f"[proxy:{request_id}] final response status={resp.status} resp_url={str(resp.url)[:500]} content_type={resp.headers.get('Content-Type', '')} content_length={resp.headers.get('Content-Length', '')}"
-        )
-        if resp.status not in (200, 206):
+        if bili_url:
             await close_session()
-            status_exc = ValueError(f"服务器返回状态码: {resp.status}")
-            raise HTTPException(
-                status_code=resp.status, detail=f"下载失败，状态码: {resp.status}"
-            ) from status_exc
-
-        # 后续逻辑以实际最终响应 URL 为准，避免相对跳转后仍沿用初始 URL
-        import urllib.parse
-
-        parsed_url = urllib.parse.urlparse(str(resp.url))
-        url = str(resp.url)
-
-        # 提取文件名，根据URL扩展名智能判断
-        filename = parsed_url.path.split("/")[-1].split("?")[0]
-        content_type = resp.headers.get("Content-Type", "").lower()
-
-        # Content-Type 兜底：非 bilibili CDN 的 MP4/AAC 响应同样需要 FFmpeg 转码
-        # （LX06 固件不支持 MP4/AAC 容器，需转为 MP3；电台流不转码）
-        if not is_radio and not _is_bili_cdn(parsed_url.netloc):
-            if any(
-                ct in content_type for ct in ("video/mp4", "audio/mp4", "audio/aac")
-            ):
-                final_url = str(resp.url)
-                await close_session()
-                log.info(
-                    f"[proxy:{request_id}] content-type fallback -> ffmpeg content_type={content_type} final_url={final_url[:500]}"
-                )
-                return await _ffmpeg_mp3_stream(final_url)
-
-        # 判断是否为 m3u8 文件
-        is_m3u8 = (
-            url.lower().endswith(".m3u8")
-            or "mpegurl" in content_type
-            or "m3u8" in content_type
+            return await _ffmpeg_mp3_stream(
+                bili_url, self_netlocs=self_netlocs, allowed_private_netlocs=allowed_private
+            )
+        if resp is None or resp.status not in PROXY_OK_STATUSES:
+            code = resp.status if resp is not None else 502
+            await close_session()
+            raise HTTPException(status_code=code, detail=f"下载失败，状态码: {code}")
+        return await _build_proxy_stream_response(
+            request_id, resp, is_radio, close_session, self_netlocs, allowed_private
         )
-        log.info(
-            f"[proxy:{request_id}] filename={filename!r} is_m3u8={is_m3u8} parsed_netloc={parsed_url.netloc}"
-        )
-
-        if not filename:
-            # 根据URL扩展名或Content-Type设置默认文件名
-            path_lower = parsed_url.path.lower()
-            if path_lower.endswith(".m3u8") or is_m3u8:
-                filename = "stream.m3u8"
-            elif path_lower.endswith(".m3u"):
-                filename = "stream.m3u"
-            else:
-                filename = "output.mp3"
-
-        # 如果是 m3u8 文件，需要处理内容，将相对路径替换为代理 URL
-        if is_m3u8:
-            try:
-                # 读取完整的 m3u8 内容
-                m3u8_content = await resp.text()
-                await close_session()
-                log.info(
-                    f"[proxy:{request_id}] processing m3u8 len={len(m3u8_content)} base_url={url[:500]}"
-                )
-
-                # 处理 m3u8 内容，替换资源 URL
-                processed_content = _process_m3u8_content(m3u8_content, url, is_radio)
-                log.info(
-                    f"[proxy:{request_id}] m3u8 processed len={len(processed_content)} filename={filename}"
-                )
-
-                # 返回处理后的内容
-                return Response(
-                    content=processed_content,
-                    media_type="application/vnd.apple.mpegurl",
-                    headers={"Content-Disposition": f'inline; filename="{filename}"'},
-                )
-            except Exception as e:
-                log.exception(f"[proxy:{request_id}] 处理 m3u8 文件失败: {e}")
-                # 失败时返回原始内容
-                await close_session()
-                raise
-
-        # 非 m3u8 文件，使用流式传输
-        async def stream_generator():
-            total_bytes = 0
-            try:
-                async for data in resp.content.iter_chunked(4096):
-                    total_bytes += len(data)
-                    yield data
-            except Exception as e:
-                log.exception(
-                    f"[proxy:{request_id}] stream_generator error after {total_bytes} bytes: {e}"
-                )
-                raise
-            finally:
-                log.info(
-                    f"[proxy:{request_id}] stream finished total_bytes={total_bytes} resp_url={str(resp.url)[:500]}"
-                )
-                await close_session()
-
-        return StreamingResponse(
-            stream_generator(),
-            media_type=resp.headers.get("Content-Type", "audio/mpeg"),
-            headers={"Content-Disposition": f'inline; filename="{filename}"'},
-            background=BackgroundTask(close_session),
-        )
-
-    except aiohttp.ClientConnectionError as e:
-        log.exception(f"[proxy:{request_id}] ClientConnectionError: {e}")
+    except HTTPException:
         await close_session()
-        raise HTTPException(status_code=502, detail=f"连接错误: {str(e)}") from e
-    except asyncio.TimeoutError as e:
-        log.exception(f"[proxy:{request_id}] TimeoutError: {e}")
+        raise
+    except aiohttp.ClientConnectionError as exc:
         await close_session()
-        raise HTTPException(status_code=504, detail="下载超时") from e
-    except Exception as e:
-        log.exception(f"[proxy:{request_id}] unhandled proxy error: {e}")
+        raise HTTPException(status_code=502, detail=f"连接错误: {str(exc)}") from exc
+    except asyncio.TimeoutError as exc:
         await close_session()
-        raise HTTPException(status_code=500, detail=f"发生错误: {str(e)}") from e
+        raise HTTPException(status_code=504, detail="下载超时") from exc
+    except Exception as exc:
+        log.exception(f"[proxy:{request_id}] unhandled proxy error: {exc}")
+        await close_session()
+        raise HTTPException(status_code=500, detail=f"发生错误: {str(exc)}") from exc
 
 
 @router.get("/proxy/{type}", summary="类型化代理接口")
-async def proxy_with_type(type: str, urlb64: str = "", token: str = ""):
-    """支持路径参数的代理接口
-
-    Args:
-        type: 类型，music 或 radio
-        urlb64: Base64编码的URL
-    """
+async def proxy_with_type(
+    type: str,
+    request: Request,
+    response: FastAPIResponse,
+    urlb64: str = "",
+    token: str = "",
+    credentials: Annotated[HTTPBasicCredentials | None, Depends(security)] = None,
+):
+    """支持短 token（供音箱拉流）或已鉴权 urlb64 的代理接口。"""
     if type not in ("music", "radio"):
         raise HTTPException(status_code=400, detail="type 参数必须是 music 或 radio")
 
     is_radio = type == "radio"
-
-    # token 短链模式
     if token:
         cached = get_proxy_token(token)
         if cached is None:
             raise HTTPException(status_code=404, detail="token 已过期或不存在")
         real_url, is_radio = cached
-        # 不删除 token，允许音箱和 ffprobe 多次请求同一首歌
-        import base64 as _b64
+        return await _proxy_handler(real_url, is_radio=is_radio, allow_self_plugin=True)
 
-        urlb64 = _b64.b64encode(real_url.encode("utf-8")).decode("utf-8")
-
-    return await _proxy_handler(urlb64, is_radio=is_radio)
+    # 非短 token 模式必须强制通过身份认证，阻断未授权 SSRF
+    verification(request, response, credentials)
+    decoded_url = _decode_base64_url(urlb64, uuid.uuid4().hex[:8], is_radio)
+    return await _proxy_handler(decoded_url, is_radio=is_radio, allow_self_plugin=False)
 
 
 @router.get("/proxy", summary="基于正常下载逻辑的代理接口")
-async def proxy(urlb64: str):
-    """代理接口（向后兼容）
-
-    Args:
-        urlb64: Base64编码的URL
-    """
-    return await _proxy_handler(urlb64, is_radio=False)
+async def proxy(urlb64: str, Verifcation=Depends(verification)):
+    """代理接口（仅限已鉴权用户调用）。"""
+    decoded_url = _decode_base64_url(urlb64, uuid.uuid4().hex[:8], False)
+    return await _proxy_handler(decoded_url, is_radio=False, allow_self_plugin=False)

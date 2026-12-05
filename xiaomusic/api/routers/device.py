@@ -6,9 +6,11 @@ import urllib.parse
 from fastapi import (
     APIRouter,
     Depends,
+    HTTPException,
 )
 
 from xiaomusic.api.dependencies import (
+    config,
     log,
     verification,
     xiaomusic,
@@ -17,6 +19,10 @@ from xiaomusic.api.models import (
     Did,
     DidCmd,
     DidVolume,
+)
+from xiaomusic.utils.security_utils import (
+    build_self_netlocs,
+    validate_proxy_url,
 )
 
 router = APIRouter(dependencies=[Depends(verification)])
@@ -99,11 +105,22 @@ async def cmd_status():
 
 
 @router.get("/playurl")
-async def playurl(did: str, url: str):
-    """播放 URL"""
+async def playurl(did: str, url: str, proxy: bool = False):
+    """播放 URL，支持由服务端校验并签发短 token 代理链接。"""
     if not xiaomusic.did_exist(did):
         return {"ret": "Did not exist"}
     decoded_url = urllib.parse.unquote(url)
+    if proxy:
+        try:
+            await validate_proxy_url(
+                decoded_url,
+                self_netlocs=build_self_netlocs(config),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        decoded_url = xiaomusic.music_library._get_proxy_url(
+            decoded_url, is_radio=False
+        )
     log.info(f"playurl did: {did} url: {decoded_url}")
     return await xiaomusic.play_url(did=did, arg1=decoded_url)
 

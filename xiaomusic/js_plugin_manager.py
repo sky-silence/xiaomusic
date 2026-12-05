@@ -15,6 +15,28 @@ import subprocess
 import threading
 import time
 from typing import Any
+from urllib.parse import urljoin
+
+from xiaomusic.utils.security_utils import (
+    JS_PLUGIN_EXTENSION,
+    MAX_JS_PLUGIN_SIZE_BYTES,
+    build_self_netlocs,
+    resolve_safe_plugin_path,
+    validate_external_url_sync,
+    validate_plugin_name,
+)
+
+JS_PLUGIN_DISABLED_ERROR = (
+    "JS 插件执行默认关闭，存在安全风险，如需启用请配置 XIAOMUSIC_ENABLE_JS_PLUGIN=true"
+)
+NODE_MAX_OLD_SPACE_ARG = "--max-old-space-size=128"
+NODE_PERMISSION_FLAG = "--permission"
+NODE_HELP_TIMEOUT_SEC = 5
+NODE_SAFE_ENV_KEYS = ("PATH", "NODE_PATH", "LANG", "LC_ALL", "TZ", "HOME", "TMPDIR")
+PLUGIN_DOWNLOAD_TIMEOUT_SEC = 30
+PLUGIN_DOWNLOAD_MAX_REDIRECTS = 5
+PLUGIN_DOWNLOAD_CHUNK_SIZE = 8192
+PLUGIN_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 
 class JSPluginManager:
@@ -52,25 +74,90 @@ class JSPluginManager:
         self._auto_convert_task = None
         self._auto_convert_interval = 30  # 定时任务间隔（秒）
 
-        # 启动 Node.js 子进程
-        self._start_node_process()
+        # 仅在显式开启 JS 插件配置时才启动 Node.js 子进程并加载插件
+        self._node_supports_permission: bool | None = None
+        if self.is_js_plugin_enabled():
+            self._start_node_process()
+            self._start_message_handler()
+            self._load_plugins()
+        else:
+            self.log.info(
+                "JS 插件默认处于关闭状态，未启动 Node.js 子进程（如需启用请设置 XIAOMUSIC_ENABLE_JS_PLUGIN=true）"
+            )
 
-        # 启动消息处理线程
-        self._start_message_handler()
+    def is_js_plugin_enabled(self) -> bool:
+        """判断是否已显式开启 JS 插件执行功能。"""
+        if not self.xiaomusic or not getattr(self.xiaomusic, "config", None):
+            return False
+        return bool(getattr(self.xiaomusic.config, "enable_js_plugin", False))
 
-        # 加载插件
-        self._load_plugins()
+    def build_safe_node_env(self) -> dict[str, str]:
+        """构建最小化 Node.js 子进程环境变量，剥离小米账号等敏感变量。"""
+        return {
+            key: os.environ[key]
+            for key in NODE_SAFE_ENV_KEYS
+            if key in os.environ
+        }
+
+    def _detect_node_permission_support(self) -> bool:
+        """探测当前 Node.js 运行时是否支持 --permission 权限模型。"""
+        if self._node_supports_permission is not None:
+            return self._node_supports_permission
+        try:
+            res = subprocess.run(
+                ["node", "--help"],
+                capture_output=True,
+                text=True,
+                timeout=NODE_HELP_TIMEOUT_SEC,
+                check=False,
+            )
+            help_text = (res.stdout or "") + (res.stderr or "")
+            self._node_supports_permission = NODE_PERMISSION_FLAG in help_text
+        except Exception:
+            self._node_supports_permission = False
+        return self._node_supports_permission
+
+    def build_node_command(
+        self, runner_path: str, supports_permission: bool | None = None
+    ) -> list[str]:
+        """构建带权限隔离参数的 Node.js 子进程启动命令。"""
+        use_permission = (
+            self._detect_node_permission_support()
+            if supports_permission is None
+            else supports_permission
+        )
+        cmd = ["node", NODE_MAX_OLD_SPACE_ARG]
+        if use_permission:
+            package_dir = os.path.realpath(os.path.dirname(runner_path))
+            project_root = os.path.realpath(os.path.dirname(package_dir))
+            node_modules_dir = os.path.join(project_root, "node_modules")
+            package_json = os.path.join(project_root, "package.json")
+            read_allow = [package_dir]
+            for path in (node_modules_dir, package_json):
+                if os.path.exists(path):
+                    read_allow.append(path)
+            cmd.append(NODE_PERMISSION_FLAG)
+            for allowed_path in read_allow:
+                cmd.append(f"--allow-fs-read={allowed_path}")
+        cmd.append(runner_path)
+        return cmd
 
     def _start_node_process(self):
-        """启动 Node.js 子进程"""
+        """启动受限 Node.js 子进程"""
+        if not self.is_js_plugin_enabled():
+            self.log.warning(JS_PLUGIN_DISABLED_ERROR)
+            return
         runner_path = os.path.join(os.path.dirname(__file__), "js_plugin_runner.js")
+        cmd = self.build_node_command(runner_path)
+        safe_env = self.build_safe_node_env()
 
         try:
             self.node_process = subprocess.Popen(
-                ["node", "--max-old-space-size=128", runner_path],
+                cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                env=safe_env,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
@@ -171,6 +258,8 @@ class JSPluginManager:
         self, message: dict[str, Any], timeout: int = 30
     ) -> dict[str, Any]:
         """发送消息到 Node.js 子进程"""
+        if not self.is_js_plugin_enabled():
+            raise RuntimeError(JS_PLUGIN_DISABLED_ERROR)
         with self._lock:
             # 检查进程状态，必要时尝试重启
             if not self.node_process or self.node_process.poll() is not None:
@@ -666,41 +755,73 @@ class JSPluginManager:
             self.log.error(f"Failed to read plugin source info from config: {e}")
             return {}
 
+    def _safe_fetch_text(
+        self,
+        url: str,
+        timeout: int = PLUGIN_DOWNLOAD_TIMEOUT_SEC,
+        max_bytes: int = MAX_JS_PLUGIN_SIZE_BYTES,
+    ) -> str:
+        """安全下载外部文本内容：校验 SSRF、手动校验每跳重定向并限制体积。"""
+        import requests
+
+        self_netlocs = (
+            build_self_netlocs(self.xiaomusic.config)
+            if self.xiaomusic and getattr(self.xiaomusic, "config", None)
+            else set()
+        )
+        current_url = url
+        for _ in range(PLUGIN_DOWNLOAD_MAX_REDIRECTS + 1):
+            validate_external_url_sync(current_url, self_netlocs=self_netlocs)
+            with requests.get(
+                current_url, timeout=timeout, allow_redirects=False, stream=True
+            ) as response:
+                if response.status_code in PLUGIN_REDIRECT_STATUSES:
+                    location = response.headers.get("Location", "")
+                    if not location:
+                        raise ValueError("重定向响应缺少 Location")
+                    current_url = urljoin(current_url, location)
+                    continue
+                response.raise_for_status()
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in response.iter_content(chunk_size=PLUGIN_DOWNLOAD_CHUNK_SIZE):
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError("下载内容体积超出安全上限")
+                    chunks.append(chunk)
+                encoding = response.encoding or "utf-8"
+                return b"".join(chunks).decode(encoding, errors="replace")
+        raise ValueError("重定向次数过多")
+
     def refresh_plugin_source(self) -> dict[str, Any]:
         """更新订阅源"""
+        if not self.is_js_plugin_enabled():
+            return {"success": False, "error": JS_PLUGIN_DISABLED_ERROR}
         try:
-            if os.path.exists(self.plugins_config_path):
-                with open(self.plugins_config_path, encoding="utf-8") as f:
-                    config_data = json.load(f)
-                music_free_info = config_data.get("music_free_info", {})
-                plugin_source = music_free_info.get("plugin_source", {})
-                source_url = plugin_source.get("source_url", "")
-                if source_url:
-                    import requests
-
-                    # 请求源地址
-                    response = requests.get(source_url, timeout=30)
-                    response.raise_for_status()  # 抛出HTTP错误
-                    # 解析响应JSON
-                    json_data = response.json()
-                    # 校验响应格式 - 检查是否包含 plugins 数组
-                    if not isinstance(json_data, dict) or "plugins" not in json_data:
-                        return {"success": False, "error": "无效订阅源！"}
-                    plugins_array = json_data["plugins"]
-                    if not isinstance(plugins_array, list):
-                        return {"success": False, "error": "无效订阅源！"}
-                    # 写入插件文本
-                    self.download_and_save_plugin(plugins_array)
-                    # 使缓存失效
-                    self._invalidate_config_cache()
-                    self.reload_plugins()
-                    return {"success": True}
-                else:
-                    return {"success": False, "error": "未找到配置订阅源！"}
-            else:
+            if not os.path.exists(self.plugins_config_path):
                 return {"success": False}
+            with open(self.plugins_config_path, encoding="utf-8") as f:
+                config_data = json.load(f)
+            music_free_info = config_data.get("music_free_info", {})
+            plugin_source = music_free_info.get("plugin_source", {})
+            source_url = plugin_source.get("source_url", "")
+            if not source_url:
+                return {"success": False, "error": "未找到配置订阅源！"}
+
+            raw_text = self._safe_fetch_text(source_url)
+            json_data = json.loads(raw_text)
+            if not isinstance(json_data, dict) or "plugins" not in json_data:
+                return {"success": False, "error": "无效订阅源！"}
+            plugins_array = json_data["plugins"]
+            if not isinstance(plugins_array, list):
+                return {"success": False, "error": "无效订阅源！"}
+
+            self.download_and_save_plugin(plugins_array)
+            self._invalidate_config_cache()
+            self.reload_plugins()
+            return {"success": True}
         except Exception as e:
-            self.log.error(f"Failed to toggle OpenAPI config: {e}")
+            self.log.error(f"Failed to refresh plugin source: {e}")
             return {"success": False, "error": str(e)}
 
     def download_and_save_plugin(self, plugins_array: list) -> bool:
@@ -745,62 +866,39 @@ class JSPluginManager:
         return all_success
 
     def download_single_plugin(self, plugin_name: str, plugin_url: str) -> bool:
-        """下载并保存单个插件
-
-        Args:
-            plugin_name: 插件名称
-            plugin_url: 插件下载URL
-
-        Returns:
-            bool: 下载保存是否成功
-        """
-        import requests
-
-        # 检查插件名称是否合法
-        sys_files = ["ALL", "all", "OpenAPI", "OPENAPI"]
-        if plugin_name in sys_files:
-            self.log.error(f"Plugin name {plugin_name} is reserved and cannot be used")
+        """下载并保存单个插件，校验启用开关、文件名边界与 SSRF 防护。"""
+        if not self.is_js_plugin_enabled():
+            self.log.warning(JS_PLUGIN_DISABLED_ERROR)
             return False
 
-        # 创建插件目录
         os.makedirs(self.plugins_dir, exist_ok=True)
+        try:
+            safe_name = validate_plugin_name(plugin_name)
+            file_path = resolve_safe_plugin_path(self.plugins_dir, safe_name)
+        except ValueError as exc:
+            self.log.error(f"Invalid plugin name {plugin_name!r}: {exc}")
+            return False
 
-        # 生成文件路径
-        plugin_filename = f"{plugin_name}.js"
-        file_path = os.path.join(self.plugins_dir, plugin_filename)
-
-        # 检查是否已存在同名插件
+        plugin_filename = f"{safe_name}{JS_PLUGIN_EXTENSION}"
         if os.path.exists(file_path):
-            self.log.warning(f"Plugin {plugin_name} already exists, will overwrite")
+            self.log.warning(f"Plugin {safe_name} already exists, will overwrite")
 
         try:
-            # 下载插件内容
-            response = requests.get(plugin_url, timeout=30)
-            response.raise_for_status()
-
-            # 验证下载的内容是否为有效的JS代码（简单检查是否以有意义的JS字符开头）
-            content = response.text.strip()
+            content = self._safe_fetch_text(plugin_url).strip()
             if not content:
-                self.log.error(f"Downloaded plugin {plugin_name} has empty content")
+                self.log.error(f"Downloaded plugin {safe_name} has empty content")
                 return False
 
-            # 保存插件文件
             with open(file_path, "w", encoding="utf-8") as f:
                 f.write(content)
 
-            self.log.info(f"Successfully downloaded and saved plugin: {plugin_name}")
-
-            # 更新插件配置
-            self.update_plugin_config(plugin_name, plugin_filename)
+            self.log.info(f"Successfully downloaded and saved plugin: {safe_name}")
+            self.update_plugin_config(safe_name, plugin_filename)
             return True
-
-        except requests.exceptions.RequestException as e:
-            self.log.error(
-                f"Failed to download plugin {plugin_name} from {plugin_url}: {e}"
-            )
-            return False
         except Exception as e:
-            self.log.error(f"Failed to save plugin {plugin_name}: {e}")
+            self.log.error(
+                f"Failed to download/save plugin {safe_name} from {plugin_url}: {e}"
+            )
             return False
 
     def update_plugin_source_url(self, source_url: str) -> dict[str, Any]:
@@ -961,8 +1059,17 @@ class JSPluginManager:
                     }
 
     def load_plugin(self, plugin_name: str) -> bool:
-        """加载单个插件"""
-        plugin_file = os.path.join(self.plugins_dir, f"{plugin_name}.js")
+        """加载单个插件，校验启用开关与路径边界。"""
+        if not self.is_js_plugin_enabled():
+            self.log.warning(JS_PLUGIN_DISABLED_ERROR)
+            return False
+
+        try:
+            safe_name = validate_plugin_name(plugin_name)
+            plugin_file = resolve_safe_plugin_path(self.plugins_dir, safe_name)
+        except ValueError as exc:
+            self.log.error(f"Blocked unsafe plugin load {plugin_name!r}: {exc}")
+            return False
 
         if not os.path.exists(plugin_file):
             raise FileNotFoundError(f"Plugin file not found: {plugin_file}")
@@ -972,25 +1079,23 @@ class JSPluginManager:
                 js_code = f.read()
 
             response = self._send_message(
-                {"action": "load", "name": plugin_name, "code": js_code}
+                {"action": "load", "name": safe_name, "code": js_code}
             )
 
             if response["success"]:
-                self.plugins[plugin_name] = {
+                self.plugins[safe_name] = {
                     "status": "loaded",
                     "load_time": time.time(),
                     "enabled": True,
                 }
-                self.log.info(f"Loaded JS plugin: {plugin_name}")
+                self.log.info(f"Loaded JS plugin: {safe_name}")
                 return True
-            else:
-                self.log.error(
-                    f"Failed to load JS plugin {plugin_name}: {response['error']}"
-                )
-                return False
-
+            self.log.error(
+                f"Failed to load JS plugin {safe_name}: {response['error']}"
+            )
+            return False
         except Exception as e:
-            self.log.error(f"Failed to load JS plugin {plugin_name}: {e}")
+            self.log.error(f"Failed to load JS plugin {safe_name}: {e}")
             return False
 
     def refresh_plugin_list(self) -> list[dict[str, Any]]:
@@ -2546,6 +2651,9 @@ class JSPluginManager:
 
     # 启用插件
     def enable_plugin(self, plugin_name: str) -> bool:
+        if not self.is_js_plugin_enabled():
+            return False
+        validate_plugin_name(plugin_name)
         if plugin_name in self.plugins:
             self.plugins[plugin_name]["enabled"] = True
             # 读取、修改 插件配置json文件：① 将plugins_info属性中对于的插件状态改为禁用、2：将 enabled_plugins中对应插件移除
@@ -2602,6 +2710,7 @@ class JSPluginManager:
 
     # 禁用插件
     def disable_plugin(self, plugin_name: str) -> bool:
+        validate_plugin_name(plugin_name)
         # 读取、修改 插件配置json文件：① 将plugins_info属性中对于的插件状态改为禁用、2：将 enabled_plugins中对应插件移除
         if plugin_name in self.plugins:
             self.plugins[plugin_name]["enabled"] = False
@@ -2655,6 +2764,7 @@ class JSPluginManager:
     # 卸载插件
     def uninstall_plugin(self, plugin_name: str) -> bool:
         """卸载插件：移除配置信息并删除插件文件"""
+        validate_plugin_name(plugin_name)
         if plugin_name in self.plugins:
             try:
                 # 从内存中移除插件
@@ -2700,8 +2810,10 @@ class JSPluginManager:
                         f"Plugin config updated for uninstalled plugin {plugin_name}"
                     )
 
-                # 删除插件文件夹中的指定插件文件
-                plugin_file_path = os.path.join(self.plugins_dir, f"{plugin_name}.js")
+                # 删除插件文件夹中的指定插件文件（强制校验路径边界防止穿越删文件）
+                plugin_file_path = resolve_safe_plugin_path(
+                    self.plugins_dir, plugin_name
+                )
                 if os.path.exists(plugin_file_path):
                     os.remove(plugin_file_path)
                     self.log.info(f"Plugin file removed: {plugin_file_path}")
@@ -2716,6 +2828,9 @@ class JSPluginManager:
 
     def reload_plugins(self):
         """重新加载所有插件"""
+        if not self.is_js_plugin_enabled():
+            self.plugins.clear()
+            return
         self.log.info("Reloading all plugins...")
         # 清空现有插件状态
         self.plugins.clear()

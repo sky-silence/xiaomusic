@@ -14,9 +14,14 @@ from fastapi import (
 from fastapi.responses import RedirectResponse
 
 from xiaomusic.api.dependencies import (
+    config,
     log,
     verification,
     xiaomusic,
+)
+from xiaomusic.utils.security_utils import (
+    build_self_netlocs,
+    validate_proxy_url,
 )
 from xiaomusic.api.models import (
     DidPlayMusic,
@@ -97,16 +102,21 @@ async def search_online_playlist_detail(
 
 @router.get("/api/proxy/real-url")
 async def get_real_music_url(url: str = Query(..., description="原始url")):
-    """通过服务端代理获取真实的URL，不止是音频url,可能还有图片url"""
+    """通过服务端代理获取真实的URL，并校验协议与防 SSRF 限制。"""
+    self_netlocs = build_self_netlocs(config)
     try:
-        # 获取真实的URL
-        real_url = await xiaomusic.get_real_url_of_openapi(url)
-        # 直接重定向到真实URL
-        return RedirectResponse(url=real_url)
+        await validate_proxy_url(url, self_netlocs=self_netlocs)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
 
+    try:
+        real_url = await xiaomusic.get_real_url_of_openapi(url)
+        await validate_proxy_url(real_url, self_netlocs=self_netlocs)
+        return RedirectResponse(url=real_url)
+    except HTTPException:
+        raise
     except Exception as e:
         log.error(f"获取真实URL失败: {e}")
-        # 如果代理获取失败，重定向到原始URL
         return RedirectResponse(url=url)
 
 

@@ -212,7 +212,10 @@ class Config:
         os.getenv("XIAOMUSIC_ENABLE_SAVE_TAG", "false").lower() == "true"
     )
     enable_analytics: bool = (
-        os.getenv("XIAOMUSIC_ENABLE_ANALYTICS", "true").lower() == "true"
+        os.getenv("XIAOMUSIC_ENABLE_ANALYTICS", "false").lower() == "true"
+    )
+    enable_js_plugin: bool = (
+        os.getenv("XIAOMUSIC_ENABLE_JS_PLUGIN", "false").lower() == "true"
     )
     get_ask_by_mina: bool = (
         os.getenv("XIAOMUSIC_GET_ASK_BY_MINA", "false").lower() == "true"
